@@ -114,7 +114,7 @@ public final class BayesianCWDecoder {
     /// Debounce threshold as fraction of dit blocks.
     /// Gaps shorter than this are merged with the preceding tone.
     /// Range: 0.2 - 0.6. Default: 0.407 (Optuna trial 17)
-    public var debounceFraction: Double = 0.407
+    public var debounceFraction: Double = 0.2   // heavy fists key quarter-dit gaps (see CWDemodulator)
 
     // -- Threshold adaptation --
 
@@ -133,6 +133,12 @@ public final class BayesianCWDecoder {
     /// mid-element dips from AGC pumping or flutter don't chop elements.
     /// Range: 0.2 - 1.0. Default: 0.4
     public var hysteresisOffRatio: Double = 0.4
+    /// Gate-OFF threshold as a fraction of the tone's own level (upper
+    /// bound on how far below the tone the gate may stay open).
+    /// Off by default (0): on deep QSB and AGC pumping the tone's own
+    /// level sags faster than the tracker follows, and a cap splits
+    /// elements. Left as a knob for slow-decay channels.
+    public var tailOffFraction: Double = 0
 
     /// Threshold fraction for moderate noise.
     /// Range: 0.15 - 0.5. Default: 0.363 (Optuna trial 17)
@@ -177,7 +183,7 @@ public final class BayesianCWDecoder {
 
     // Tone detection
     private var toneFilter: GoertzelFilter
-    private let blockSize: Int
+    public let blockSize: Int
     private var sampleBuffer: [Float] = []
     private var fftBandpassFilter: OverlapAddFilter
 
@@ -240,7 +246,7 @@ public final class BayesianCWDecoder {
     // confirmed channel that degenerates is revoked by the rhythm
     // watchdog; held copy is released by a relaxed last-chance check
     // when the channel closes, or dropped as noise.
-    public var probationMinElements: Int = 8
+    public var probationMinElements: Int = 12
     public var probationMaxClassCV: Double = 0.28
     public var probationMaxGapError: Double = 0.40
     public var probationRevokeEMA: Double = 0.25
@@ -252,7 +258,7 @@ public final class BayesianCWDecoder {
     private var provisionalSince: Int?
     private var probationElementCount = 0
     private let probationWindow = 16
-    private let probationSustain = 4
+    private let probationSustain = 6
 
     // Adaptive gap clustering (see CWDemodulator for rationale)
     private var intraGapDits: Double = 1.0
@@ -292,6 +298,38 @@ public final class BayesianCWDecoder {
     // Speed tracking
     private var ditBlocks: Double
     private var initialDitBlocks: Double
+
+    /// Debounce (sub-dit gap merging) is capped in absolute terms. Its
+    /// window scales with the tracked dit, and a tracker that band noise
+    /// has dragged to the slow floor would otherwise merge every
+    /// intra-character gap of a normal-speed signal into one long tone —
+    /// blobs that read as very slow keying and keep the tracker pinned,
+    /// with no way out. 4 blocks (40 ms) still absorbs noise dropouts
+    /// but never swallows the gaps of copy up to ~30 WPM.
+    private static let maxDebounceBlocks = 4
+
+    /// Unconfirmed elements after which the speed tracker is re-centred
+    /// on the configured speed. Noise elements (a CW filter's passband
+    /// noise looks like a tone) have random durations and walk the
+    /// tracker to a floor it then can't leave; real copy confirms in
+    /// ~12 elements, long before this fires.
+    private static let unconfirmedRecenterElements = 48
+
+    private func recenterSpeedIfUnconfirmed() {
+        guard !emissionConfirmed else { return }
+        speedTracker.removeAll()
+        ditBlocks = initialDitBlocks
+        // The same goes for AFC: on noise it follows whichever bin is
+        // loudest and wanders off the operator's tuning, then can't hear
+        // the real signal through the narrow filter when it arrives.
+        if abs(currentToneFrequency - configuration.toneFrequency) > 15 {
+            currentToneFrequency = configuration.toneFrequency
+            rebuildFilters()
+            afcBlockCount = 0
+            afcCenterAccum = 0
+            for i in 0..<afcAccumulators.count { afcAccumulators[i] = 0 }
+        }
+    }
     private var speedTracker: [Double] = []
     private var lastKeyDownBlocks: Double = 0
     private var lastElementWasDit: Bool = true
@@ -348,6 +386,36 @@ public final class BayesianCWDecoder {
     }
 
     public var currentConfiguration: CWConfiguration { configuration }
+
+    // MARK: - Streaming Hooks (CWStreamingDecoder) — see CWDemodulator
+
+    public var sampleClock: Int { blockCount * blockSize }
+    public var onCharacterEmitted: ((TimedCharacter) -> Void)?
+    public var onSignalChanged: ((Bool, Double) -> Void)?
+    public var onKeyingElement: ((KeyingElement) -> Void)?
+
+    private var timelineToneStart: Double = 0
+    private var pendingTimelineElement: KeyingElement?
+
+    private func toneEdgeSample(fraction: Double) -> Double {
+        (Double(blockCount - 1) + fraction) * Double(blockSize)
+    }
+
+    private func deliverPendingTimelineElement() {
+        guard let element = pendingTimelineElement else { return }
+        pendingTimelineElement = nil
+        onKeyingElement?(element)
+    }
+
+    private func deliver(_ char: Character) {
+        onCharacterDecoded?(char, currentToneFrequency)
+        onCharacterEmitted?(TimedCharacter(character: char, frequency: currentToneFrequency, sample: sampleClock))
+    }
+
+    private func deliverSignal(_ detected: Bool) {
+        onSignalDetected?(detected, currentToneFrequency)
+        onSignalChanged?(detected, currentToneFrequency)
+    }
     public var minWPM: Double = 4.0
     public var maxWPM: Double = 60.0
 
@@ -538,8 +606,18 @@ public final class BayesianCWDecoder {
             // OFF floor at 3× noise: in low-SNR chatter the hysteresis
             // gap must not sit inside the noise distribution, or the gate
             // never closes and band noise decodes as endless E/T strings.
-            thresholdOff = max(noisePower + thresholdFraction * hysteresisOffRatio * range,
-                               noisePower * 3.0)
+            let relativeOff = max(noisePower + thresholdFraction * hysteresisOffRatio * range,
+                                  noisePower * 3.0)
+            // Tail cap: the OFF threshold never sits more than ~6 dB below
+            // the tone's own level. On a strong signal the noise-relative
+            // OFF point can be 10+ dB down, and a tone that decays slowly
+            // — room reverb when the mic hears a speaker, a slow AGC —
+            // takes 40+ ms to get there, stretching every element and
+            // eating every intra-character gap until whole characters
+            // merge into one blob. -6 dB is reached within a few ms of
+            // key-up, yet is deeper than the sub-element dips QSB and
+            // multipath produce.
+            thresholdOff = max(relativeOff, effectiveSignal * tailOffFraction)
         } else {
             thresholdOn = noisePower * 8.0
             thresholdOff = noisePower * max(8.0 * hysteresisOffRatio, 3.0)
@@ -715,7 +793,7 @@ public final class BayesianCWDecoder {
         let newDetected = toneBlocksSeen >= 3
         if newDetected != _signalDetected {
             _signalDetected = newDetected
-            onSignalDetected?(newDetected, currentToneFrequency)
+            deliverSignal(newDetected)
             if !newDetected {
                 flushCharacter()
             }
@@ -740,6 +818,7 @@ public final class BayesianCWDecoder {
                     }
                     wordSpaceEmitted = false
                 }
+                timelineToneStart = toneEdgeSample(fraction: toneStartFraction)
                 state = .inTone
                 stateDurationBlocks = 1
                 characterFlushed = false
@@ -749,10 +828,11 @@ public final class BayesianCWDecoder {
                     if _signalDetected {
                         _signalDetected = false
                         toneBlocksSeen = 0
-                        onSignalDetected?(false, currentToneFrequency)
+                        deliverSignal(false)
                     }
                     if signalBootstrapped {
                         flushPending()
+                        recenterSpeedIfUnconfirmed()
                         signalBootstrapped = false
                         signalPower = 0
                         recentSignal = 0
@@ -775,6 +855,16 @@ public final class BayesianCWDecoder {
                         + (0.5 - toneStartFraction)
                         + (toneEndFraction - 0.5)
                     classifyElement(duration: duration)
+                    // Elements gathered before the initial AFC scan settles
+                    // were gated by a mis-tuned filter; the greedy path
+                    // discards them (see updateAFC) and so does the timeline.
+                    pendingTimelineElement = afcInitialScanDone ? KeyingElement(
+                        start: timelineToneStart,
+                        end: toneEdgeSample(fraction: toneEndFraction),
+                        snr: signalPower / max(noisePower, 1e-12),
+                        frequency: currentToneFrequency) : nil
+                } else {
+                    pendingTimelineElement = nil
                 }
 
                 state = .afterTone
@@ -787,20 +877,26 @@ public final class BayesianCWDecoder {
             stateDurationBlocks += 1
             if blocksSinceToneEnd >= 0 { blocksSinceToneEnd += 1 }
 
+            let debounceThreshold = min(Self.maxDebounceBlocks, max(2, Int(ditBlocks * debounceFraction)))
+            if stateDurationBlocks >= debounceThreshold {
+                deliverPendingTimelineElement()
+            }
+
             if toneOn {
                 let gapBlocks = stateDurationBlocks
                 let gapDuration = Double(gapBlocks)
                     + (toneStartFraction - 0.5)
                     + (0.5 - toneEndFraction)
-                let debounceThreshold = max(2, Int(ditBlocks * debounceFraction))
                 if gapBlocks < debounceThreshold {
                     if !currentElements.isEmpty {
                         currentElements.removeLast()
                     }
+                    pendingTimelineElement = nil
                     state = .inTone
                     stateDurationBlocks = lastToneDuration + gapBlocks + 1
                     break
                 }
+                timelineToneStart = toneEdgeSample(fraction: toneStartFraction)
 
                 let gapDit = ditBlocks
                 let interCharThreshold = gapDit * interCharThresholdDits
@@ -882,6 +978,9 @@ public final class BayesianCWDecoder {
 
         if !emissionConfirmed {
             probationElementCount += 1
+            if probationElementCount % Self.unconfirmedRecenterElements == 0 {
+                recenterSpeedIfUnconfirmed()
+            }
             probationDurations.append(duration)
             if probationDurations.count > probationWindow {
                 probationDurations.removeFirst(probationDurations.count - probationWindow)
@@ -1057,7 +1156,7 @@ public final class BayesianCWDecoder {
 
     private func emitOrHold(_ char: Character) {
         if emissionConfirmed {
-            onCharacterDecoded?(char, currentToneFrequency)
+            deliver(char)
             return
         }
         probationChars.append(char)
@@ -1078,7 +1177,7 @@ public final class BayesianCWDecoder {
         rhythmEMA = 0.1
         while probationChars.first == " " { probationChars.removeFirst() }
         for held in probationChars {
-            onCharacterDecoded?(held, currentToneFrequency)
+            deliver(held)
         }
         probationChars.removeAll()
     }
@@ -1097,7 +1196,23 @@ public final class BayesianCWDecoder {
         for duration in window {
             if duration / dit < 1.8 { dits.append(duration) } else { dahs.append(duration) }
         }
-        let gaps = probationGaps.suffix(probationWindow).map { $0 / dit }.filter { $0 <= 9.0 }
+        // Sub-dit gaps are left out of the rhythm score: a heavy fist
+        // keys quarter-dit intra-character gaps (seen off-air) and would
+        // otherwise never confirm, while impulse fragments' random short
+        // gaps must not be allowed to *look* rhythmic either — the
+        // dit/dah cluster test below remains the discriminator for them.
+        // Morse has structure inside characters: most gaps are the short
+        // ones between a character's elements (only E and T have none).
+        // Impulse noise — claps, knocks, a room — produces isolated
+        // bursts separated by long random gaps, which reads as endless
+        // E/T once its burst lengths happen to cluster. Demand that a
+        // fair share of recent gaps be intra-character.
+        let allGaps = probationGaps.suffix(probationWindow).map { $0 / dit }
+        if allGaps.count >= 6 {
+            let intra = allGaps.filter { $0 < 1.6 }.count
+            guard Double(intra) >= 0.25 * Double(allGaps.count) else { return false }
+        }
+        let gaps = allGaps.filter { $0 >= 0.6 && $0 <= 9.0 }
         var gapError = 0.0
         if gaps.count >= 3 {
             gapError = gaps.map { min(abs($0 - 1.0), abs($0 - 3.0) / 3.0, abs($0 - 7.0) / 7.0) }
@@ -1125,7 +1240,7 @@ public final class BayesianCWDecoder {
         while probationChars.first == " " { probationChars.removeFirst() }
         while probationChars.last == " " { probationChars.removeLast() }
         for held in probationChars {
-            onCharacterDecoded?(held, currentToneFrequency)
+            deliver(held)
         }
         probationChars.removeAll()
     }
@@ -1256,6 +1371,7 @@ public final class BayesianCWDecoder {
         bootstrapRun = 0
         toneStartFraction = 0.5
         toneEndFraction = 0.5
+        pendingTimelineElement = nil
         // Confirmation survives the TX mute; unconfirmed queue is stale.
         probationChars.removeAll()
         probationDurations.removeAll()
@@ -1304,6 +1420,7 @@ public final class BayesianCWDecoder {
         afcCenterAccum = 0
         beamHypotheses.removeAll()
         for i in 0..<afcAccumulators.count { afcAccumulators[i] = 0 }
+        pendingTimelineElement = nil
 
         let ditSeconds = MorseCodec.ditDuration(forWPM: configuration.wpm)
         let blockDuration = Double(blockSize) / configuration.sampleRate
@@ -1384,3 +1501,5 @@ public struct BayesianCWParams: Codable {
         if let v = noiseFloorTrackingRate { decoder.noiseFloorTrackingRate = v }
     }
 }
+
+extension BayesianCWDecoder: CWStreamingDecoder {}

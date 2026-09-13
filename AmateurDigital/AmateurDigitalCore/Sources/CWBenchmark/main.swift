@@ -356,6 +356,71 @@ class DualDecoderWrapper: CWDecoderWrapper {
     func reset() { decodedCharacters.removeAll() }
 }
 
+// MARK: - Revising decoder (provisional → final)
+
+/// Provisional-versus-final bookkeeping for `--revise` runs. The suite's
+/// scoring rules vary by category (suffix CER, junk-per-minute, binary
+/// callsign copy), so provisional and final copy are compared on plain
+/// CER here, side by side, and the churn between them is counted.
+enum RevisionStats {
+    static var lastProvisional: String?
+    static var records: [(category: String, name: String, expected: String, provisional: String, final: String)] = []
+    static var charactersEmitted = 0
+    static var charactersRevised = 0
+}
+
+class RevisingDecoderWrapper: CWDecoderWrapper {
+    let decoder: RevisingCWDecoder
+    private var segments: [Int: (provisional: String, text: String)] = [:]
+    private var order: [Int] = []
+    private var recorded = false
+
+    init(base: CWStreamingDecoder, configuration: CWConfiguration) {
+        self.decoder = RevisingCWDecoder(base: base, sampleRate: configuration.sampleRate)
+        self.decoder.onTextEvent = { [weak self] event in self?.apply(event) }
+    }
+
+    private func apply(_ event: CWTextEvent) {
+        switch event {
+        case .character(let c, let id):
+            if segments[id] == nil { order.append(id); segments[id] = ("", "") }
+            segments[id]!.provisional.append(c)
+            segments[id]!.text.append(c)
+        case .revise(let id, let text):
+            segments[id]?.text = text
+        case .finalize:
+            break
+        }
+    }
+
+    func process(samples: [Float]) {
+        decoder.process(samples: samples)
+    }
+
+    private func joined(_ keyPath: KeyPath<(provisional: String, text: String), String>) -> String {
+        order.map { segments[$0]![keyPath: keyPath].trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    var provisionalText: String { joined(\.provisional) }
+
+    var decodedText: String {
+        decoder.flushPending()   // settle every segment: revise + finalize
+        let final = joined(\.text)
+        if !recorded {
+            recorded = true
+            let provisional = provisionalText
+            RevisionStats.lastProvisional = provisional
+            RevisionStats.charactersEmitted += provisional.count
+            RevisionStats.charactersRevised += Int(characterErrorRate(expected: provisional, actual: final) * Double(max(provisional.count, 1)))
+        }
+        return final
+    }
+
+    func reset() { segments.removeAll(); order.removeAll(); recorded = false }
+}
+
 struct BenchmarkSuite {
     let hamTexts: [(name: String, text: String)] = [
         ("cq_call", "CQ CQ CQ DE W1AW K"),
@@ -370,7 +435,19 @@ struct BenchmarkSuite {
         ("prosigns", "CQ CQ DE W1AW = K"),
     ]
 
-    var results: [TestResult] = []
+    var results: [TestResult] = [] {
+        didSet {
+            // Pair the result just appended with the provisional copy the
+            // revising wrapper reported for it.
+            guard results.count > oldValue.count, let last = results.last,
+                  let provisional = RevisionStats.lastProvisional else { return }
+            RevisionStats.lastProvisional = nil
+            RevisionStats.records.append((last.category, last.name, last.expected, provisional, last.decoded))
+        }
+    }
+
+    /// Wrap the chosen decoder in RevisingCWDecoder (`--revise`).
+    var revising: Bool = false
 
     /// When true, only run the Bayesian decoder (for faster optimization).
     var bayesianOnly: Bool = false
@@ -385,6 +462,19 @@ struct BenchmarkSuite {
     var cwOptimParams: CWOptimizationParams?
 
     func makeDecoder(configuration: CWConfiguration) -> CWDecoderWrapper {
+        let inner = makeStreamingDecoder(configuration: configuration)
+        guard revising else { return inner }
+        let base: CWStreamingDecoder
+        switch inner {
+        case let w as ClassicDecoderWrapper:  base = w.demodulator
+        case let w as BayesianDecoderWrapper: base = w.decoder
+        case let w as DualDecoderWrapper:     base = w.decoder
+        default: return inner
+        }
+        return RevisingDecoderWrapper(base: base, configuration: configuration)
+    }
+
+    private func makeStreamingDecoder(configuration: CWConfiguration) -> CWDecoderWrapper {
         switch decoderMode {
         case .classic:
             let wrapper = ClassicDecoderWrapper(configuration: configuration)
@@ -1292,9 +1382,46 @@ struct BenchmarkSuite {
         print(String(repeating: "=", count: 70))
         print("COMPOSITE SCORE: \(String(format: "%.1f", compositeScore)) / 100")
         print(String(repeating: "=", count: 70))
+        printRevisionSummary(weights: weights)
 
         writeJSON(compositeScore: compositeScore)
         appendScoreHistory(compositeScore: compositeScore, categoryScores: categoryScores)
+    }
+
+    /// Provisional vs final copy on plain CER (same weights), plus churn.
+    func printRevisionSummary(weights: [String: Double]) {
+        let records = RevisionStats.records
+        guard !records.isEmpty else { return }
+        let byCategory = Dictionary(grouping: records, by: { $0.category })
+        var provSum = 0.0, finalSum = 0.0, total = 0.0
+        print()
+        print("REVISION: provisional → final (plain CER score, same weights)")
+        for (category, recs) in byCategory.sorted(by: { $0.key < $1.key }) {
+            let prov = recs.map { cerToScore(characterErrorRate(expected: $0.expected, actual: $0.provisional)) }
+                .reduce(0, +) / Double(recs.count)
+            let fin = recs.map { cerToScore(characterErrorRate(expected: $0.expected, actual: $0.final)) }
+                .reduce(0, +) / Double(recs.count)
+            let w = weights[category] ?? 1.0
+            provSum += prov * w
+            finalSum += fin * w
+            total += w
+            if abs(prov - fin) >= 0.05 {
+                print("  \(category): \(String(format: "%.1f", prov)) → \(String(format: "%.1f", fin))")
+            }
+        }
+        let churn = RevisionStats.charactersEmitted > 0
+            ? 100.0 * Double(RevisionStats.charactersRevised) / Double(RevisionStats.charactersEmitted) : 0
+        print("  provisional composite \(String(format: "%.2f", provSum / max(total, 1)))"
+              + " → final composite \(String(format: "%.2f", finalSum / max(total, 1)))"
+              + "  (churn \(String(format: "%.2f", churn))% of \(RevisionStats.charactersEmitted) chars)")
+        for r in records {
+            let p = characterErrorRate(expected: r.expected, actual: r.provisional)
+            let f = characterErrorRate(expected: r.expected, actual: r.final)
+            if abs(p - f) > 1e-9 {
+                print("    \(r.category)/\(r.name): \(f < p ? "improved" : "REGRESSED") \(String(format: "%.3f→%.3f", p, f))")
+                if f > p { print("      prov: \(r.provisional.prefix(70))\n      fin:  \(r.final.prefix(70))") }
+            }
+        }
     }
 
     func writeJSON(compositeScore: Double) {
@@ -1397,6 +1524,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--bayesian-params"),
 let bayesianOnly = CommandLine.arguments.contains("--bayesian-only")
 let compareMode = CommandLine.arguments.contains("--compare")
 let dualOnly = CommandLine.arguments.contains("--dual")
+let revising = CommandLine.arguments.contains("--revise")
 
 // Real off-air corpus: score WAV recordings against sidecar transcripts.
 // Held out of the synthetic composite — this is the overfitting check.
@@ -1404,7 +1532,7 @@ if let corpusIdx = CommandLine.arguments.firstIndex(of: "--corpus"),
    corpusIdx + 1 < CommandLine.arguments.count {
     let directory = CommandLine.arguments[corpusIdx + 1]
     let mode: DecoderMode = dualOnly ? .dual : (bayesianOnly ? .bayesian : .classic)
-    CorpusRunner.run(directory: directory, mode: mode, bayesianParams: bayesianParams)
+    CorpusRunner.run(directory: directory, mode: mode, bayesianParams: bayesianParams, revising: revising)
     exit(0)
 }
 
@@ -1417,6 +1545,7 @@ if fpOnly {
     let mode: DecoderMode = dualOnly ? .dual : (bayesianOnly ? .bayesian : .classic)
     print("Starting CW benchmark (FP subset, \(mode))...")
     var suite = BenchmarkSuite()
+    suite.revising = revising
     suite.decoderMode = mode
     suite.bayesianParams = bayesianParams
     suite.cwOptimParams = cwOptimParams
@@ -1425,12 +1554,14 @@ if fpOnly {
     // Run only the dual (diversity) decoder — what the Dits app ships.
     print("Starting CW benchmark (Dual/diversity only)...")
     var suite = BenchmarkSuite()
+    suite.revising = revising
     suite.decoderMode = .dual
     suite.runAll()
 } else if bayesianOnly {
     // Run only the Bayesian decoder (for Optuna optimization speed)
     print("Starting CW benchmark (Bayesian only)...")
     var suite = BenchmarkSuite()
+    suite.revising = revising
     suite.decoderMode = .bayesian
     suite.bayesianParams = bayesianParams
     suite.runAll()
@@ -1440,11 +1571,13 @@ if fpOnly {
 
     print("\n>>> Running CLASSIC decoder...")
     var classicSuite = BenchmarkSuite()
+    classicSuite.revising = revising
     classicSuite.decoderMode = .classic
     classicSuite.runAll()
 
     print("\n>>> Running BAYESIAN decoder...")
     var bayesianSuite = BenchmarkSuite()
+    bayesianSuite.revising = revising
     bayesianSuite.decoderMode = .bayesian
     bayesianSuite.bayesianParams = bayesianParams
     bayesianSuite.runAll()
@@ -1452,6 +1585,7 @@ if fpOnly {
     // Default: run classic decoder only
     print("Starting CW benchmark...")
     var suite = BenchmarkSuite()
+    suite.revising = revising
     suite.decoderMode = .classic
     suite.cwOptimParams = cwOptimParams
     suite.runAll()

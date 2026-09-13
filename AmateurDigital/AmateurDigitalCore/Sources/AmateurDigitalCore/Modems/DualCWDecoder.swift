@@ -43,12 +43,6 @@ public final class DualCWDecoder {
     private var classicPending: [TimedChar] = []
     private var bayesianPending: [TimedChar] = []
 
-    /// Sample clock: total samples fed so far. Using samples (not process()
-    /// call counts) makes merge timing independent of the caller's buffer
-    /// size — a benchmark feeding one giant buffer and an app feeding 85 ms
-    /// chunks behave identically.
-    private var sampleClock: Int = 0
-
     /// Merge window in samples (~350 ms): how long a character may wait for
     /// its counterpart from the other decoder before the disagreement is
     /// resolved.
@@ -70,6 +64,27 @@ public final class DualCWDecoder {
 
     /// Callback when signal detection state changes. Parameters: (detected, frequency)
     public var onSignalDetected: ((Bool, Double) -> Void)?
+
+    // MARK: - Streaming Hooks (CWStreamingDecoder)
+
+    public var onCharacterEmitted: ((TimedCharacter) -> Void)?
+    public var onSignalChanged: ((Bool, Double) -> Void)?
+    /// The classic leg's keying timeline: both legs gate the same audio
+    /// with the same block geometry, so one timeline serves the pair.
+    public var onKeyingElement: ((KeyingElement) -> Void)? {
+        get { classicDecoder.onKeyingElement }
+        set { classicDecoder.onKeyingElement = newValue }
+    }
+    public var sampleClock: Int { classicDecoder.sampleClock }
+    public var blockSize: Int { classicDecoder.blockSize }
+    public func flushPending() { flush() }
+
+    private func emit(_ timed: TimedChar) {
+        onCharacterDecoded?(timed.character, timed.frequency)
+        onCharacterEmitted?(TimedCharacter(character: timed.character,
+                                           frequency: timed.frequency,
+                                           sample: timed.timestamp))
+    }
 
     // MARK: - Public Properties
 
@@ -154,7 +169,6 @@ public final class DualCWDecoder {
     }
 
     public func process(samples: [Float]) {
-        sampleClock += samples.count
 
         // Feed audio to both decoders simultaneously
         classicDecoder.process(samples: samples)
@@ -168,11 +182,14 @@ public final class DualCWDecoder {
 
     // MARK: - Character Callbacks from Sub-Decoders
 
+    // Characters are stamped with the emitting leg's block clock rather
+    // than the fed-sample clock: the two legs share block geometry, so
+    // their stamps agree with each other and with the keying timeline.
     fileprivate func onClassicCharacter(_ character: Character, frequency: Double) {
         classicPending.append(TimedChar(
             character: character,
             frequency: frequency,
-            timestamp: sampleClock
+            timestamp: classicDecoder.sampleClock
         ))
     }
 
@@ -180,7 +197,7 @@ public final class DualCWDecoder {
         bayesianPending.append(TimedChar(
             character: character,
             frequency: frequency,
-            timestamp: sampleClock
+            timestamp: bayesianDecoder.sampleClock
         ))
     }
 
@@ -188,6 +205,7 @@ public final class DualCWDecoder {
         let detected = signalDetected
         let freq = toneFrequency
         onSignalDetected?(detected, freq)
+        onSignalChanged?(detected, freq)
     }
 
     // MARK: - Merge Logic
@@ -216,23 +234,23 @@ public final class DualCWDecoder {
               abs(c.timestamp - b.timestamp) <= mergeWindowSamples {
             classicPending.removeFirst()
             bayesianPending.removeFirst()
-            onCharacterDecoded?(c.character, c.frequency)
+            emit(c)
             credit(&classicReliability, hit: true)
             credit(&bayesianReliability, hit: true)
         }
 
         // Phase 2: resolve expired disagreements.
-        let cutoff = sampleClock - mergeWindowSamples
+        let cutoff = classicDecoder.sampleClock - mergeWindowSamples
         let classicExpired = classicPending.prefix { $0.timestamp <= cutoff }
         let bayesianExpired = bayesianPending.prefix { $0.timestamp <= cutoff }
         guard !classicExpired.isEmpty || !bayesianExpired.isEmpty else { return }
 
         if classicExpired.isEmpty {
             // Bayesian-only output: emit it, no penalty for the silent side.
-            for char in bayesianExpired { onCharacterDecoded?(char.character, char.frequency) }
+            for char in bayesianExpired { emit(char) }
             bayesianPending.removeFirst(bayesianExpired.count)
         } else if bayesianExpired.isEmpty {
-            for char in classicExpired { onCharacterDecoded?(char.character, char.frequency) }
+            for char in classicExpired { emit(char) }
             classicPending.removeFirst(classicExpired.count)
         } else {
             // True disagreement: align the two runs and emit the merged
@@ -275,7 +293,7 @@ public final class DualCWDecoder {
         func emitDivergent() {
             guard !divergentClassic.isEmpty || !divergentBayesian.isEmpty else { return }
             let winner = preferClassic ? divergentClassic : divergentBayesian
-            for ch in winner { onCharacterDecoded?(ch.character, ch.frequency) }
+            for ch in winner { emit(ch) }
             credit(&classicReliability, hit: preferClassic)
             credit(&bayesianReliability, hit: !preferClassic)
             divergentClassic.removeAll()
@@ -287,7 +305,7 @@ public final class DualCWDecoder {
         while i < a.count, j < b.count {
             if a[i] == b[j] {
                 emitDivergent()
-                onCharacterDecoded?(classicRun[i].character, classicRun[i].frequency)
+                emit(classicRun[i])
                 credit(&classicReliability, hit: true)
                 credit(&bayesianReliability, hit: true)
                 i += 1
@@ -311,7 +329,7 @@ public final class DualCWDecoder {
               abs(c.timestamp - b.timestamp) <= mergeWindowSamples {
             classicPending.removeFirst()
             bayesianPending.removeFirst()
-            onCharacterDecoded?(c.character, c.frequency)
+            emit(c)
             credit(&classicReliability, hit: true)
             credit(&bayesianReliability, hit: true)
         }
@@ -335,9 +353,9 @@ public final class DualCWDecoder {
         guard !classicPending.isEmpty || !bayesianPending.isEmpty else { return }
 
         if classicPending.isEmpty {
-            for ch in bayesianPending { onCharacterDecoded?(ch.character, ch.frequency) }
+            for ch in bayesianPending { emit(ch) }
         } else if bayesianPending.isEmpty {
-            for ch in classicPending { onCharacterDecoded?(ch.character, ch.frequency) }
+            for ch in classicPending { emit(ch) }
         } else {
             resolveDisagreement(classicPending, bayesianPending)
         }
@@ -359,7 +377,6 @@ public final class DualCWDecoder {
         bayesianDecoder.reset()
         classicPending.removeAll()
         bayesianPending.removeAll()
-        sampleClock = 0
         classicReliability = 0.60
         bayesianReliability = 0.50
     }
@@ -379,3 +396,5 @@ private class ClassicDecoderAdapter: CWDemodulatorDelegate {
         owner?.onDecoderSignalChanged()
     }
 }
+
+extension DualCWDecoder: CWStreamingDecoder {}

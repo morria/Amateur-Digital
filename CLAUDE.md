@@ -198,6 +198,59 @@ Decoded text → ModemServiceDelegate → ChatViewModel → UI
 
 **CW specifics**: Goertzel block ~10ms (480 samples), AFC range ±250 Hz in 25 Hz steps, rise/fall 5ms raised-cosine, dash:dot ratio 3.0 (handles 2.5-4.0). Benchmark: 96.3/100.
 
+**CW provisional → revised output** (`Modems/RevisingCWDecoder.swift`,
+`TimelineDecoder.swift`, `KeyingTimeline.swift`): all three streaming
+decoders conform to `CWStreamingDecoder` — they stamp every emitted
+character with a block sample clock (`TimedCharacter`) and report every
+gate-accepted element (`KeyingElement`, delivered once the gap after it
+outlives the debounce window; elements before the initial AFC scan are
+dropped, as the greedy path drops them). `RevisingCWDecoder` wraps a
+base decoder: characters go out at once as provisional copy in
+*segments* (runs of keying split by an 8-dit gap or the client's
+`markBoundary()`); at word gaps, segment boundaries and silence it
+refits one dit length / gap clusters / tone to the whole retained window
+(`TimelineDecoder.fit`, two-means in log space; Farnsworth char gaps
+fit as char gaps) and re-decodes the segment with a beam that crosses
+character boundaries using the ham-text prior (`TimelineDecoder.decode`),
+emitting `CWTextEvent.revise(segmentID:text:)` when it differs and
+`.finalize` after 6 s / two segments back. Revisions are only trusted
+when the fit is rhythmic (two tight clusters ~3× apart) and within 40 %
+edit distance of the provisional text. `CWBenchmark --revise` (with
+`--dual` etc.) scores provisional vs final copy on plain CER and churn;
+dual 96.7 → 97.2 composite (2026-09-07), gains on farnsworth, jitter,
+qrn, long_message, speed/5wpm, churn 0.33 %. Not yet done: envelope re-gating
+(re-thresholding the stored Goertzel power at the fitted frequency),
+and a real-audio CW corpus (none exists in `samples/`).
+
+**Off-air findings (2026-09-13, iPad mic listening to a receiver's
+speaker, recordings pulled with `xcrun devicectl device copy from
+--domain-type appDataContainer --domain-identifier com.w2asm.dits
+--source Documents`):** a receiver's CW-filter passband noise looks
+like a tone to the Goertzel detector, so the decoder bootstraps on
+noise; its random element lengths walked the speed tracker to the
+5 WPM floor and the AFC 90 Hz off tune, and the dit-scaled debounce
+(0.4 dit ≈ 100 ms) then merged every intra-character gap of the real
+signal into one blob — a trap with no exit. The sender also keyed a
+heavy fist (25 ms gaps against 90 ms dits). Fixes in both streaming
+decoders: `recenterSpeedIfUnconfirmed()` (speed tracker + AFC back to
+the configured values every 48 unconfirmed elements and at
+un-bootstrap), debounce 0.2 dit capped at 4 blocks, probation gap
+error over gaps ≥ 0.6 dit only (sub-dit intra gaps neither count for
+nor against), an intra-gap share rule (≥ 25 % of recent gaps must be
+intra-character — impulse noise is isolated bursts), and probation
+evidence raised to 12 elements sustained over 6 (the finer gap merge
+leaves impulse fragments unmerged, and their lengths cluster by luck
+at the old 8/4). `tailOffFraction` (gate OFF relative to the tone) is a
+knob, default off: it split elements under deep QSB and AGC pumping
+and the off-air gaps were real, not a decay tail. Residual: the
+impulsive_room FP scenario leaks a lone "SE" over 30 s (84/100, was
+100); measured alternatives either lost the heavy-fist copy or leaked
+more. Tried and rejected: an element-level-spread gate (the tracked
+level is smoothed and can't see impulse amplitude). `OffAirDiagnosticTests` (env `OFFAIR=<wav>`, `SECONDS`,
+`SKIP`, `FROM`/`TO`, `TONE`, `MINWPM`, `TAIL`, `PDEBUG=1`) dumps the gate
+elements, timeline fits, probation decisions, and a Goertzel envelope
+strip for a recording — the tool that found all of this.
+
 ## Codec APIs
 
 ```swift

@@ -15,7 +15,7 @@ import AmateurDigitalCore
 
 enum CorpusRunner {
 
-    static func run(directory: String, mode: DecoderMode, bayesianParams: BayesianCWParams?) {
+    static func run(directory: String, mode: DecoderMode, bayesianParams: BayesianCWParams?, revising: Bool = false) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: directory) else {
             print("Corpus: cannot read directory \(directory)")
@@ -58,11 +58,21 @@ enum CorpusRunner {
                 sampleRate: audio.sampleRate
             )
 
-            let decoder: CWDecoderWrapper
+            var decoder: CWDecoderWrapper
             switch mode {
             case .classic:  decoder = ClassicDecoderWrapper(configuration: config)
             case .bayesian: decoder = BayesianDecoderWrapper(configuration: config, params: bayesianParams)
             case .dual:     decoder = DualDecoderWrapper(configuration: config)
+            }
+            if revising {
+                let base: CWStreamingDecoder
+                switch decoder {
+                case let w as ClassicDecoderWrapper:  base = w.demodulator
+                case let w as BayesianDecoderWrapper: base = w.decoder
+                case let w as DualDecoderWrapper:     base = w.decoder
+                default: fatalError("unknown wrapper")
+                }
+                decoder = RevisingDecoderWrapper(base: base, configuration: config)
             }
             decoder.process(samples: audio.samples)
 
@@ -70,7 +80,12 @@ enum CorpusRunner {
             let cer = characterErrorRate(expected: truth, actual: decoded)
             totalCER += cer
             scored += 1
-            print("  \(wav): tone=\(Int(tone))Hz cer=\(String(format: "%.1f%%", cer * 100))")
+            if let r = decoder as? RevisingDecoderWrapper {
+                let provisionalCER = characterErrorRate(expected: truth, actual: r.provisionalText)
+                print("  \(wav): tone=\(Int(tone))Hz cer=\(String(format: "%.1f%%", cer * 100)) (provisional \(String(format: "%.1f%%", provisionalCER * 100)))")
+            } else {
+                print("  \(wav): tone=\(Int(tone))Hz cer=\(String(format: "%.1f%%", cer * 100))")
+            }
             print("    expected: \(truth.prefix(60))")
             print("    decoded:  \(decoded.prefix(60))")
         }
