@@ -550,7 +550,7 @@
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_RESOURCE_ACCESS_LOCATION = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "Amateur Digital";
+				INFOPLIST_KEY_CFBundleDisplayName = Modes;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Amateur Digital uses your location to automatically determine your Maidenhead grid square and QTH for amateur radio operation.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Amateur Digital needs microphone access to receive and decode digital radio signals (RTTY, PSK31, etc.) from your radio via an audio interface.";
@@ -587,7 +587,7 @@
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_RESOURCE_ACCESS_LOCATION = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "Amateur Digital";
+				INFOPLIST_KEY_CFBundleDisplayName = Modes;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Amateur Digital uses your location to automatically determine your Maidenhead grid square and QTH for amateur radio operation.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Amateur Digital needs microphone access to receive and decode digital radio signals (RTTY, PSK31, etc.) from your radio via an audio interface.";
